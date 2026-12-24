@@ -14,6 +14,8 @@
 --   read NAME TITLE     a reading starts
 --   set NAME VALUE      the interface answers "ok" or "no" on stdin
 --   answer TEXT
+--   speak               the program says the answer until it ends
+--   mute                it cannot say the answer
 --   failed REASON       key, limit, network, model, photo, speech, voice or setup;
 --                       speech: no words in the recording, voice: no speech API
 local Client, Model = require("client"), require("model")
@@ -196,6 +198,14 @@ local function answer(configPath, kind, rate, recording, photo)
             if #text > 1800 then text = text:sub(1, utf8.offset(text, 0, 1801) - 1) .. "…" end
             emit("answer", text)
             remember(settings.history, past, question, text)
+            if config.voice and os.getenv("SPARK_ALOUD") == "1" then
+                -- The answer is there, so this error does not change the result.
+                local ok, err = pcall(Speech.say, config, text, function() emit("speak") end)
+                if not ok then
+                    if os.getenv("SPARK_DEBUG") then io.stderr:write(tostring(type(err) == "table" and err.message or err), "\n") end
+                    emit("mute")
+                end
+            end
             return
         end
         for _, item in ipairs(reply.items) do input[#input + 1] = item end

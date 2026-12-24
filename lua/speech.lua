@@ -109,4 +109,152 @@ function Speech.transcribe(config, recording, options)
     return reply.text:match("^%s*(.-)%s*$"), reply
 end
 
+-- Decode base64 that comes in parts of any size. The result of feed() has only
+-- complete groups; finish() gives the state for the next string.
+local function decoder()
+    local pack = string.pack
+    local values, held = {}, ""
+    for index = 1, 64 do
+        values[("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"):byte(index)] = index - 1
+    end
+    local self = {}
+    function self.feed(part)
+        -- JSON can write "/" as "\/".
+        part = (held .. part):gsub("\\/", "/")
+        -- The slash can come with the next part.
+        local whole = (part:sub(-1) == "\\" and #part - 1 or #part) // 4 * 4
+        held = part:sub(whole + 1)
+        local out, at = {}, 1
+        -- A slow processor needs large steps to be faster than the speech. The
+        -- slow loop below takes the padding and reports wrong characters.
+        while at + 15 <= whole do
+            local a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p = part:byte(at, at + 15)
+            a, b, c, d, e, f, g, h = values[a], values[b], values[c], values[d], values[e], values[f], values[g], values[h]
+            i, j, k, l, m, n, o, p = values[i], values[j], values[k], values[l], values[m], values[n], values[o], values[p]
+            if not (a and b and c and d and e and f and g and h and i and j and k and l and m and n and o and p) then break end
+            out[#out + 1] = pack(">I6I6", a << 42 | b << 36 | c << 30 | d << 24 | e << 18 | f << 12 | g << 6 | h,
+                i << 42 | j << 36 | k << 30 | l << 24 | m << 18 | n << 12 | o << 6 | p)
+            at = at + 16
+        end
+        for at = at, whole, 4 do
+            local a, b, c, d = part:byte(at, at + 3)
+            local x, y = values[a], values[b]
+            if not x or not y or (not values[c] and c ~= 61) or (not values[d] and d ~= 61) then
+                error("invalid audio data", 0)
+            end
+            local bits = x << 18 | y << 12 | (values[c] or 0) << 6 | (values[d] or 0)
+            out[#out + 1] = d ~= 61 and string.char(bits >> 16, bits >> 8 & 255, bits & 255) or
+                c ~= 61 and string.char(bits >> 16, bits >> 8 & 255) or string.char(bits >> 16)
+        end
+        return table.concat(out)
+    end
+    function self.finish() held = "" end
+    return self
+end
+
+-- Find the audio in a stream of chat completion events. An event can be longer
+-- than the free memory, so do not wait for its end. sink() gets linear samples.
+function Speech.audioParser(sink)
+    local decode, buffer, inside = decoder(), "", false
+    return function(chunk)
+        buffer = buffer .. chunk
+        while true do
+            if inside then
+                local stop = buffer:find('"', 1, true)
+                local part = buffer:sub(1, (stop or #buffer + 1) - 1)
+                buffer = stop and buffer:sub(stop + 1) or ""
+                local samples = decode.feed(part)
+                if samples ~= "" then sink(samples) end
+                if not stop then return end
+                decode.finish()
+                inside = false
+            else
+                -- In a text of the model these quotes have a backslash.
+                local _, last = buffer:find('"data"%s*:%s*"')
+                if not last then
+                    buffer = buffer:sub(-64)
+                    return
+                end
+                buffer = buffer:sub(last + 1)
+                inside = true
+            end
+        end
+    end
+end
+
+-- Say a text with the model in config.voice, which answers POST
+-- /v1/chat/completions with a stream of linear 16-bit samples. voice.player is
+-- a program that plays them from stdin; "{rate}" in it is the sample rate.
+-- started() runs before the first sound. Return after the last one.
+function Speech.say(config, text, started)
+    local core, process = require("asenta.core"), require("asenta.process")
+    local endpoint, transport, voice = config.model, config.transport or {}, config.voice
+    assert(endpoint.via ~= "server", "speech needs direct model access")
+    local token = endpoint.keyEnv and assert(os.getenv(endpoint.keyEnv), "missing credential variable: " .. endpoint.keyEnv)
+    assert(type(voice.player) == "table" and tostring(voice.player[1]):sub(1, 1) == "/",
+        "the player needs an absolute program path")
+    -- The patterns can need a character after the word.
+    text = text .. " "
+    for _, pair in ipairs(voice.replace or {}) do text = text:gsub(pair[1], pair[2]) end
+    text = text:match("^%s*(.-)%s*$")
+
+    local rate, player, finish = voice.sampleRate or 24000, nil, nil
+    local first, odd = "", ""
+    local function play(samples)
+        samples = odd .. samples
+        odd = #samples % 2 == 1 and samples:sub(-1) or ""
+        samples = samples:sub(1, #samples - #odd)
+        for at = 1, #samples, 4096 do
+            local part = samples:sub(at, at + 4095)
+            if not player:send(part, 20000) then error("the player stopped", 0) end
+            local now = core.monotonic_ms()
+            finish = math.max(finish or now, now) + #part * 500 / rate
+        end
+    end
+    local function open(samples)
+        -- A server can send a WAV header in place of plain samples.
+        if samples:sub(1, 4) == "RIFF" then
+            local _, last = samples:find("data....")
+            rate = ("<I4"):unpack(samples, 25)
+            samples = samples:sub((last or 44) + 1)
+        end
+        assert(rate >= 8000 and rate <= 48000, "invalid sample rate")
+        local argv = {}
+        for index, value in ipairs(voice.player) do argv[index] = value:gsub("{rate}", tostring(rate)) end
+        player = process.spawn{argv=argv, stdoutBytes=4096, stderrBytes=1024,
+            env={PATH="/bin:/sbin:/usr/bin:/usr/sbin", LC_ALL="C", HOME="/tmp"}}
+        started()
+        play(samples)
+    end
+    local parse = Speech.audioParser(function(samples)
+        if player then return play(samples) end
+        first = first .. samples
+        if #first >= 64 then
+            samples, first = first, nil
+            open(samples)
+        end
+    end)
+    local messages = json.array{{role="user", content=text}}
+    if voice.instructions then table.insert(messages, 1, {role="system", content=voice.instructions}) end
+    local ok, status, body = pcall(http.request, {method="POST",
+        url=assert(endpoint.baseUrl, "endpoint is required"):gsub("/$", "") .. "/v1/chat/completions",
+        token=token, caFile=transport.caFile, timeoutMs=voice.timeoutMs or 240000,
+        -- A second of speech is about 28 bytes of text and 60 KB of base64. This is
+        -- the limit of an error page, too, so it follows the text.
+        maxBytes=262144 + 8192 * #text,
+        headers={["Content-Type"]="application/json"}, consume=parse,
+        body=json.encode{model=assert(voice.alias, "voice.alias is required"), stream=true,
+            modalities=json.array{"text", "audio"}, audio={voice=voice.voice or "alloy", format="pcm16"},
+            messages=messages}})
+    if ok and status and status >= 200 and status < 300 and player then
+        -- The player has the sound already, but it still needs time to play it.
+        core.sleep(math.ceil(math.max(0, (finish or 0) - core.monotonic_ms())) + 400)
+    end
+    if player then player:close() end
+    if not ok then fail({message=tostring(status)}) end
+    if not status then fail({message="transport: " .. tostring(body)}) end
+    if status < 200 or status >= 300 then fail({status=status, message="HTTP " .. status .. " at /v1/chat/completions"}) end
+    if not finish then fail({message="no audio in the answer"}) end
+end
+
 return Speech

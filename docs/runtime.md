@@ -90,7 +90,7 @@ a raw recording that the model endpoint transcribes: with `POST /v1/stt` of xAI,
 or with `POST /v1/audio/transcriptions` if the configuration has
 `"speech": {"api": "openai", "alias": "MODEL"}` (only for `mulaw`). The
 worker writes events to stdout, one line each, for a user interface: `heard`,
-`read`, `set`, `answer` and `failed`. The comment at the start of the file
+`read`, `set`, `answer`, `speak`, `mute` and `failed`. The comment at the start of the file
 describes them.
 
 A JPEG or PNG file of at most 2 MiB as the last argument goes to the model with
@@ -119,6 +119,26 @@ echo 'How are you?' | agent-lua companion.lua config.json text
 agent-lua companion.lua config.json mulaw 16000 question.raw
 echo 'What is this?' | agent-lua companion.lua config.json text photo.jpg
 ```
+
+#### Say the answer
+
+With `SPARK_ALOUD=1` and a `voice` object, the companion says each answer after
+the `answer` event. `speak` comes before the first sound, and the process ends
+after the last one. SIGTERM stops the sound at once. If there is no voice, the
+event is `mute`.
+
+The voice model must answer a streamed `POST /v1/chat/completions` with
+`modalities` `text` and `audio`: base64 of linear 16-bit samples, one channel, in
+`choices[0].delta.audio.data`. It must read the text
+of the user message as it is; a model for conversation needs `instructions`.
+
+| Field | Meaning |
+|---|---|
+| `alias`, `voice` | Model, and the name of its voice (default `alloy`). |
+| `sampleRate` | Samples per second, 24000 by default. A WAV header in the stream has priority. |
+| `instructions` | Optional system message, for example "Read the text of the user aloud. Do not answer it." |
+| `player` | Program and arguments that play the samples from stdin. `{rate}` becomes the sample rate. The program must not wait for a full buffer. |
+| `replace` | List of Lua patterns and replacements for the spoken text, for example for units. They work on bytes, so use `[%s%p]` for the end of a word. |
 
 ## State and process lifecycle
 

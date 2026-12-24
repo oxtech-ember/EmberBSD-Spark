@@ -22,6 +22,9 @@ type companionModel struct {
 	status   int
 	audio    []byte
 	speech   map[string]any
+	voice    map[string]any
+	stream   []string
+	spoken   map[string]any
 }
 
 func (m *companionModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +82,21 @@ func (m *companionModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		m.audio, _ = io.ReadAll(file)
 		io.WriteString(w, `{"text":"Как батарея?"}`)
+		return
+	}
+	if r.URL.Path == "/v1/chat/completions" {
+		if err := json.NewDecoder(r.Body).Decode(&m.spoken); err != nil {
+			m.t.Error(err)
+		}
+		if len(m.stream) == 0 {
+			w.WriteHeader(404)
+			return
+		}
+		for _, part := range m.stream {
+			io.WriteString(w, part)
+			w.(http.Flusher).Flush()
+			time.Sleep(time.Millisecond)
+		}
 		return
 	}
 	if r.URL.Path != "/v1/responses" {
@@ -142,6 +160,9 @@ func runCompanion(t *testing.T, m *companionModel, directory, key, input string,
 	if m.speech != nil {
 		config["speech"] = m.speech
 	}
+	if m.voice != nil {
+		config["voice"] = m.voice
+	}
 	data, _ := json.Marshal(config)
 	if err := os.WriteFile(filepath.Join(directory, "agent.json"), data, 0600); err != nil {
 		t.Fatal(err)
@@ -154,7 +175,7 @@ func runCompanion(t *testing.T, m *companionModel, directory, key, input string,
 	if path == "" {
 		path = "/usr/local/share/lua/5.5/?.lua;;"
 	}
-	command.Env = append(os.Environ(), "LUA_PATH="+root+"/lua/?.lua;"+path, "TEST_KEY="+key, "SPARK_ROLE_NOTE=Humor: 40 of 100.")
+	command.Env = append(os.Environ(), "LUA_PATH="+root+"/lua/?.lua;"+path, "TEST_KEY="+key, "SPARK_ROLE_NOTE=Humor: 40 of 100.", "SPARK_ALOUD=1")
 	command.Stdin = strings.NewReader(input)
 	command.WaitDelay = time.Second
 	var stderr bytes.Buffer
@@ -306,6 +327,69 @@ func TestCompanionPhoto(t *testing.T) {
 	for _, path := range []string{photo, photo + ".missing"} {
 		if output, _ = runCompanion(t, m, directory, "device-secret", "Что это?\n", "text", path); output != "failed\tphoto\n" {
 			t.Errorf("wrong file: %q", output)
+		}
+	}
+}
+
+func TestCompanionSaysTheAnswer(t *testing.T) {
+	directory := t.TempDir()
+	samples := make([]byte, 24001*2)
+	for i := range samples {
+		samples[i] = byte(i * 7 / 3)
+	}
+	// Events of odd sizes, with escaped slashes and other text around them.
+	var stream strings.Builder
+	stream.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"a \\\"data\\\": \\\"no\\\"\"}}]}\n\n")
+	for at, size := 0, 1; at < len(samples); at, size = at+size, size*3+1 {
+		data := base64.StdEncoding.EncodeToString(samples[at:min(at+size, len(samples))])
+		stream.WriteString("data: {\"choices\":[{\"delta\":{\"audio\":{\"id\":\"x\",\"data\": \"" +
+			strings.ReplaceAll(data, "/", "\\/") + "\"}}}]}\n\n")
+	}
+	stream.WriteString("data: [DONE]\n\n")
+	header := []byte("RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x22\x56\x00\x00\x44\xac\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+	wave := "data: {\"audio\":{\"data\":\"" + base64.StdEncoding.EncodeToString(append(header, samples...)) + "\"}}\n\n"
+	for _, test := range []struct {
+		name, stream, rate string
+		part               int
+	}{{"samples", stream.String(), "48000", 1000}, {"small parts", stream.String(), "48000", 7}, {"wave", wave, "22050", 3000}} {
+		file := filepath.Join(directory, "sound")
+		m := &companionModel{t: t, replies: []string{modelReply(modelText("Заряд 4,18 В."))}, voice: map[string]any{
+			"alias": "voice", "sampleRate": 48000, "instructions": "Read it.", "replace": [][]string{{" В([%s%p])", " вольта%1"}},
+			"player": []string{"/bin/sh", "-c", "echo {rate} > " + file + ".rate; exec cat > " + file}}}
+		for at := 0; at < len(test.stream); at += test.part {
+			m.stream = append(m.stream, test.stream[at:min(at+test.part, len(test.stream))])
+		}
+		start := time.Now()
+		output, err := runCompanion(t, m, directory, "device-secret", "Как ты?\n", "text")
+		if err != nil || output != "answer\tЗаряд 4,18 В.\nspeak\n" {
+			t.Fatal(test.name, err, output)
+		}
+		if got, _ := os.ReadFile(file); !bytes.Equal(got, samples) {
+			t.Error(test.name, "samples:", len(got), len(samples))
+		}
+		if rate, _ := os.ReadFile(file + ".rate"); string(rate) != test.rate+"\n" {
+			t.Error(test.name, "rate:", string(rate))
+		}
+		// The program must live until the player is ready.
+		if took := time.Since(start); took < 500*time.Millisecond+400*time.Millisecond {
+			t.Error(test.name, "ended after", took)
+		}
+		messages := m.spoken["messages"].([]any)
+		if messages[0].(map[string]any)["content"] != "Read it." {
+			t.Error(test.name, "instructions:", messages)
+		}
+		message := messages[1].(map[string]any)
+		if message["content"] != "Заряд 4,18 вольта." || m.spoken["model"] != "voice" || m.spoken["stream"] != true {
+			t.Error(test.name, "request:", m.spoken)
+		}
+	}
+	for name, stream := range map[string][]string{"missing": nil, "no audio": {"data: [DONE]\n\n"},
+		"wrong data": {"\"data\":\"!!!!\""}, "other escape": {"\"data\":\"\\u002b\\u002b\""}} {
+		m := &companionModel{t: t, stream: stream, replies: []string{modelReply(modelText("Да."))},
+			voice: map[string]any{"alias": "voice", "player": []string{"/bin/cat"}}}
+		if output, err := runCompanion(t, m, directory, "device-secret", "Как ты?\n", "text"); err != nil ||
+			output != "answer\tДа.\nmute\n" {
+			t.Error(name, err, output)
 		}
 	}
 }
