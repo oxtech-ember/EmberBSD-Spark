@@ -1,7 +1,9 @@
 -- Answer one question about the device that this program runs on.
 --
---   agent-lua companion.lua CONFIG text            the question is the first line of stdin
---   agent-lua companion.lua CONFIG FORMAT RATE FILE    FILE is a raw recording
+--   agent-lua companion.lua CONFIG text [PHOTO]    the question is the first line of stdin
+--   agent-lua companion.lua CONFIG FORMAT RATE FILE [PHOTO]    FILE is a raw recording
+--
+-- PHOTO is a JPEG or PNG file. The model gets it with the question.
 --
 -- It needs no task server: one process answers one question with the selected
 -- Responses model. The model can call only the readings and settings that the
@@ -12,7 +14,7 @@
 --   read NAME TITLE     a reading starts
 --   set NAME VALUE      the interface answers "ok" or "no" on stdin
 --   answer TEXT
---   failed REASON       key, limit, network, model, speech, voice or setup;
+--   failed REASON       key, limit, network, model, photo, speech, voice or setup;
 --                       speech: no words in the recording, voice: no speech API
 local Client, Model = require("client"), require("model")
 local Speech, Registry = require("speech"), require("registry")
@@ -124,7 +126,8 @@ local function remember(path, past, question, answer)
     if file:close() and ok then os.rename(path .. ".new", path) end
 end
 
-local function answer(configPath, kind, rate, recording)
+local function answer(configPath, kind, rate, recording, photo)
+    if kind == "text" then photo = rate end
     local config = json.decode(readFile(configPath, 65536))
     local directory = configPath:match("^(.*/)") or "./"
     local settings = assert(config.companion, "companion configuration is required")
@@ -162,7 +165,21 @@ local function answer(configPath, kind, rate, recording)
         input[#input + 1] = {role="user", content=turn.question}
         input[#input + 1] = {role="assistant", content=turn.answer}
     end
-    input[#input + 1] = {role="user", content=question}
+    -- The file stays open until the end, because each turn sends it again.
+    local picture <close> = photo and io.open(photo, "rb") or nil
+    if photo then
+        local start = picture and picture:read(8) or ""
+        local kind = start:sub(1, 3) == "\255\216\255" and "image/jpeg" or
+            start == "\137PNG\r\n\26\n" and "image/png"
+        if not kind then error({reason="photo", message="no readable photo"}, 0) end
+        config.transport.maxUploadBytes = 3*1024*1024
+        input[#input + 1] = {role="user", content=json.array{
+            {type="input_text", text=question},
+            {type="input_image", image_url=json.data_uri(picture, kind, 2*1024*1024)}}}
+        question = question .. " [with a photo]"
+    else
+        input[#input + 1] = {role="user", content=question}
+    end
 
     local registry = tools(settings)
     local definitions = registry:definitions()
@@ -200,7 +217,7 @@ if not ok then
         local status = tonumber(err.status)
         -- xAI answers 400 to an unknown key.
         if status == 400 and tostring(err.message):find("API key", 1, true) then status = 401 end
-        reason = (err.reason == "speech" or err.reason == "voice") and err.reason or err.reason == "setup" and "setup" or
+        reason = (err.reason == "speech" or err.reason == "voice" or err.reason == "photo") and err.reason or err.reason == "setup" and "setup" or
             (status == 401 or status == 403) and "key" or status == 429 and "limit" or
             status and "model" or err.message and tostring(err.message):find("^transport") and "network" or "model"
     end

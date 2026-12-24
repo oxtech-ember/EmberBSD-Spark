@@ -2,6 +2,7 @@ package probe
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -274,5 +275,37 @@ func TestCompanionOpenAISpeech(t *testing.T) {
 	output, _ = runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)
 	if output != "failed\tvoice\n" {
 		t.Errorf("no speech model: %q", output)
+	}
+}
+
+func TestCompanionPhoto(t *testing.T) {
+	directory := t.TempDir()
+	photo := filepath.Join(directory, "photo.jpg")
+	picture := append([]byte{0xff, 0xd8, 0xff, 0xe0}, bytes.Repeat([]byte{0, 1, 0xff}, 60000)...)
+	os.WriteFile(photo, picture, 0600)
+	m := &companionModel{t: t, replies: []string{modelReply(call("1", "log", "{}")), modelReply(modelText("Разъём.")),
+		modelReply(modelText("Да."))}}
+	output, err := runCompanion(t, m, directory, "device-secret", "Что это?\n", "text", photo)
+	if err != nil || !strings.HasSuffix(output, "answer\tРазъём.\n") {
+		t.Fatal(err, output)
+	}
+	want := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(picture)
+	for i := range 2 {
+		content := m.requests[i]["input"].([]any)[1].(map[string]any)["content"].([]any)
+		if content[0].(map[string]any)["text"] != "Что это?" || content[1].(map[string]any)["image_url"] != want {
+			t.Error("the photo is not in request", i)
+		}
+	}
+	if _, err = runCompanion(t, m, directory, "device-secret", "Точно?\n", "text"); err != nil {
+		t.Fatal(err)
+	}
+	if past := m.requests[2]["input"].([]any)[1].(map[string]any)["content"]; past != "Что это? [with a photo]" {
+		t.Error("history:", past)
+	}
+	os.WriteFile(photo, []byte("text"), 0600)
+	for _, path := range []string{photo, photo + ".missing"} {
+		if output, _ = runCompanion(t, m, directory, "device-secret", "Что это?\n", "text", path); output != "failed\tphoto\n" {
+			t.Errorf("wrong file: %q", output)
+		}
 	}
 }

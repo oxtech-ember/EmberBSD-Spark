@@ -93,6 +93,9 @@ worker writes events to stdout, one line each, for a user interface: `heard`,
 `read`, `set`, `answer` and `failed`. The comment at the start of the file
 describes them.
 
+A JPEG or PNG file of at most 2 MiB as the last argument goes to the model with
+the question. The history keeps only a note that there was a photo.
+
 The model gets one built-in tool, `state`, and the tools from the `companion`
 object of the configuration:
 
@@ -114,6 +117,7 @@ lua5.5 package.lua "$DKJSON" companion companion.lua --entry examples/companion.
   lua/registry.lua lua/speech.lua
 echo 'How are you?' | agent-lua companion.lua config.json text
 agent-lua companion.lua config.json mulaw 16000 question.raw
+echo 'What is this?' | agent-lua companion.lua config.json text photo.jpg
 ```
 
 ## State and process lifecycle
