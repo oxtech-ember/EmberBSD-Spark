@@ -86,7 +86,9 @@ lua5.5 package.lua "$DKJSON" workshop ask-workshop.lua --entry examples/ask-phot
 
 The [companion worker](../examples/companion.lua) answers one question about the
 device that it runs on, without a task server. The question is text on stdin, or
-a raw recording that `POST /v1/stt` of the model endpoint transcribes. The
+a raw recording that the model endpoint transcribes: with `POST /v1/stt` of xAI,
+or with `POST /v1/audio/transcriptions` if the configuration has
+`"speech": {"api": "openai", "alias": "MODEL"}` (only for `mulaw`). The
 worker writes events to stdout, one line each, for a user interface: `heard`,
 `read`, `set`, `answer` and `failed`. The comment at the start of the file
 describes them.

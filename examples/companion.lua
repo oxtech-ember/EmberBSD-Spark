@@ -12,7 +12,8 @@
 --   read NAME TITLE     a reading starts
 --   set NAME VALUE      the interface answers "ok" or "no" on stdin
 --   answer TEXT
---   failed REASON       key, limit, network, model, speech or setup
+--   failed REASON       key, limit, network, model, speech, voice or setup;
+--                       speech: no words in the recording, voice: no speech API
 local Client, Model = require("client"), require("model")
 local Speech, Registry = require("speech"), require("registry")
 local json, core, process = require("json"), require("asenta.core"), require("asenta.process")
@@ -140,7 +141,11 @@ local function answer(configPath, kind, rate, recording)
         local ok, text = pcall(Speech.transcribe, config, recording,
             {format=kind, sampleRate=math.tointeger(tonumber(rate)), language=settings.language})
         if not ok then
-            if type(text) == "table" then error(text, 0) end
+            if type(text) == "table" then
+                -- The server has no speech API, or not with this model.
+                if text.status == 400 or text.status == 404 or text.status == 501 then text.reason = "voice" end
+                error(text, 0)
+            end
             error({reason="setup", message=text}, 0)
         end
         question = text
@@ -195,7 +200,7 @@ if not ok then
         local status = tonumber(err.status)
         -- xAI answers 400 to an unknown key.
         if status == 400 and tostring(err.message):find("API key", 1, true) then status = 401 end
-        reason = err.reason == "speech" and "speech" or err.reason == "setup" and "setup" or
+        reason = (err.reason == "speech" or err.reason == "voice") and err.reason or err.reason == "setup" and "setup" or
             (status == 401 or status == 403) and "key" or status == 429 and "limit" or
             status and "model" or err.message and tostring(err.message):find("^transport") and "network" or "model"
     end

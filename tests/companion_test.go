@@ -20,6 +20,7 @@ type companionModel struct {
 	replies  []string
 	status   int
 	audio    []byte
+	speech   map[string]any
 }
 
 func (m *companionModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +57,27 @@ func (m *companionModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.t.Error("the file is not the last field:", len(names))
 		}
 		io.WriteString(w, `{"text":" Как батарея?\n","language":"ru","duration":1}`)
+		return
+	}
+	if r.URL.Path == "/v1/audio/transcriptions" {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			m.t.Error(err)
+			return
+		}
+		if m.speech["alias"] == "missing" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.FormValue("model") != "whisper" || r.FormValue("language") != "ru" {
+			m.t.Error("speech form:", r.Form)
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil || header.Filename != "speech.wav" {
+			m.t.Error("speech file:", err)
+			return
+		}
+		m.audio, _ = io.ReadAll(file)
+		io.WriteString(w, `{"text":"Как батарея?"}`)
 		return
 	}
 	if r.URL.Path != "/v1/responses" {
@@ -115,6 +137,9 @@ func runCompanion(t *testing.T, m *companionModel, directory, key, input string,
 					"argv": []string{"/bin/sh", "-c", "i=0; while [ $i -lt 9000 ]; do echo a$i; i=$((i+1)); done; echo b1; echo b2; echo b secret; echo a"}}},
 			"settings": []any{map[string]any{"name": "volume", "description": "Volume.", "minimum": 0, "maximum": 100}},
 		},
+	}
+	if m.speech != nil {
+		config["speech"] = m.speech
 	}
 	data, _ := json.Marshal(config)
 	if err := os.WriteFile(filepath.Join(directory, "agent.json"), data, 0600); err != nil {
@@ -223,5 +248,31 @@ func TestCompanionFailures(t *testing.T) {
 		if err == nil || output != "failed\t"+test.reason+"\n" {
 			t.Errorf("%s: %q", test.reason, output)
 		}
+	}
+}
+
+func TestCompanionOpenAISpeech(t *testing.T) {
+	directory := t.TempDir()
+	file := filepath.Join(directory, "speech.raw")
+	audio := bytes.Repeat([]byte{0xff, 0x7f, 0x80, 0x00, 0xf0}, 2001)
+	os.WriteFile(file, audio, 0600)
+	m := &companionModel{t: t, speech: map[string]any{"api": "openai", "alias": "whisper"},
+		replies: []string{modelReply(modelText("Да."))}}
+	output, err := runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)
+	if err != nil || output != "heard\tКак батарея?\nanswer\tДа.\n" {
+		t.Fatal(err, output)
+	}
+	if len(m.audio) != 44+2*len(audio) || string(m.audio[:4]) != "RIFF" || string(m.audio[36:40]) != "data" {
+		t.Fatal("wave file:", len(m.audio))
+	}
+	// Reference values of ITU-T G.711.
+	want := []byte{0, 0, 0, 0, 0x7c, 0x7d, 0x84, 0x82, 120, 0}
+	if got := m.audio[44:54]; !bytes.Equal(got, want) || !bytes.Equal(m.audio[len(m.audio)-10:], want) {
+		t.Error("samples:", got)
+	}
+	m.speech["alias"] = "missing"
+	output, _ = runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)
+	if output != "failed\tvoice\n" {
+		t.Errorf("no speech model: %q", output)
 	}
 }
