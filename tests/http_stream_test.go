@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,12 +12,72 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+// Without AES instructions the other ciphers need most of a small processor.
+func TestHTTPPrefersChaCha20(t *testing.T) {
+	var offered []uint16
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.Version != tls.VersionTLS13 || r.TLS.CipherSuite != tls.TLS_CHACHA20_POLY1305_SHA256 {
+			t.Errorf("version %x, cipher %x", r.TLS.Version, r.TLS.CipherSuite)
+		}
+	}))
+	server.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		offered = hello.CipherSuites
+		return nil, nil
+	}}
+	server.StartTLS()
+	defer server.Close()
+	directory := t.TempDir()
+	roots, script := filepath.Join(directory, "roots.pem"), filepath.Join(directory, "get.lua")
+	os.WriteFile(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600)
+	os.WriteFile(script, []byte(`local s, e = require("asenta.http").request{method="GET", url=arg[1], caFile=arg[2]}
+assert(s == 200, e)`), 0600)
+	root, _ := filepath.Abs("..")
+	if output, err := exec.Command(filepath.Join(root, "build/agent-lua"), script, server.URL, roots).CombinedOutput(); err != nil {
+		t.Fatal(err, string(output))
+	}
+	if len(offered) < 2 || offered[0] != tls.TLS_CHACHA20_POLY1305_SHA256 || offered[1] != tls.TLS_AES_128_GCM_SHA256 ||
+		slices.Contains(offered, tls.TLS_AES_256_GCM_SHA384) {
+		t.Errorf("order of the ciphers: %x", offered)
+	}
+}
+
+func TestHTTPIdleLimit(t *testing.T) {
+	stop := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 6; i++ {
+			io.WriteString(w, "data")
+			w.(http.Flusher).Flush()
+			time.Sleep(400 * time.Millisecond)
+		}
+		if r.URL.Path == "/stops" {
+			select {
+			case <-stop:
+			case <-r.Context().Done():
+			}
+		}
+	}))
+	defer server.Close()
+	defer close(stop)
+	script := filepath.Join(t.TempDir(), "get.lua")
+	os.WriteFile(script, []byte(`local http, core = require("asenta.http"), require("asenta.core")
+assert(http.request{method="GET", url=arg[1] .. "/slow", timeoutMs=20000, idleMs=2000} == 200)
+local start = core.monotonic_ms()
+assert(not http.request{method="GET", url=arg[1] .. "/stops", timeoutMs=20000, idleMs=2000})
+-- curl takes the mean of some seconds.
+assert(core.monotonic_ms() - start < 15000)`), 0600)
+	root, _ := filepath.Abs("..")
+	if output, err := exec.Command(filepath.Join(root, "build/agent-lua"), script, server.URL).CombinedOutput(); err != nil {
+		t.Fatal(err, string(output))
+	}
+}
 
 func TestHTTPStreamsRequestJSONWithBoundedReads(t *testing.T) {
 	var mu sync.Mutex

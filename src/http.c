@@ -163,6 +163,7 @@ int host_http(lua_State *L) {
     luaL_argcheck(L, (lua_Integer)(size_t)upload_limit == upload_limit, 1,
         "maxUploadBytes exceeds the addressable size");
     lua_Integer timeout = number(L, "timeoutMs", 30000);
+    lua_Integer idle = number(L, "idleMs", timeout);
     const char *url = field(L, "url", NULL);
     const char *method = field(L, "method", "GET");
     const char *ca = field(L, "caFile", NULL);
@@ -243,6 +244,11 @@ int host_http(lua_State *L) {
     curl_easy_setopt(connection, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(connection, CURLOPT_UPLOAD_BUFFERSIZE, 16384L);
     curl_easy_setopt(connection, CURLOPT_TIMEOUT_MS, (long)timeout);
+    if (idle < timeout) {
+        /* End a stream without data long before the limit for all of it. */
+        curl_easy_setopt(connection, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(connection, CURLOPT_LOW_SPEED_TIME, (long)((idle + 999) / 1000));
+    }
     curl_easy_setopt(connection, CURLOPT_CONNECTTIMEOUT_MS, (long)timeout);
     curl_easy_setopt(connection, CURLOPT_WRITEFUNCTION, receive);
     curl_easy_setopt(connection, CURLOPT_WRITEDATA, &transfer);
@@ -252,6 +258,12 @@ int host_http(lua_State *L) {
     curl_easy_setopt(connection, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(connection, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(connection, CURLOPT_PROTOCOLS_STR, "http,https");
+    /* Without AES instructions ChaCha20 is more than ten times faster, and with
+     * them it is fast enough. A server with an order of its own often has
+     * AES-256 before ChaCha20, so do not offer AES-256. Each TLS 1.3 server must
+     * know AES-128. A TLS library without this option keeps its own list. */
+    curl_easy_setopt(connection, CURLOPT_TLS13_CIPHERS,
+        "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
     if (ca && *ca) curl_easy_setopt(connection, CURLOPT_CAINFO, ca);
     if (reader) {
         curl_easy_setopt(connection, CURLOPT_POST, 1L);
