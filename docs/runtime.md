@@ -82,6 +82,38 @@ lua5.5 package.lua "$DKJSON" workshop ask-workshop.lua --entry examples/ask-phot
   lua/base64.lua lua/json.lua lua/client.lua lua/model.lua
 ```
 
+### Ask about the device
+
+The [companion worker](../examples/companion.lua) answers one question about the
+device that it runs on, without a task server. The question is text on stdin, or
+a raw recording that `POST /v1/stt` of the model endpoint transcribes. The
+worker writes events to stdout, one line each, for a user interface: `heard`,
+`read`, `set`, `answer` and `failed`. The comment at the start of the file
+describes them.
+
+The model gets one built-in tool, `state`, and the tools from the `companion`
+object of the configuration:
+
+| Field | Meaning |
+|---|---|
+| `language` | Language of the speech, for example `ru`. |
+| `history` | File for the last four questions and answers. Without it each question stands alone. Use a directory that no other user can write. |
+| `readings` | Programs that read the device. `argv` starts with an absolute path; there is no shell. `keep` and `drop` are lists of Lua patterns for lines, and `last` is the number of lines from the end (at most 60). |
+| `settings` | Integer values with `minimum` and `maximum`. The worker writes `set NAME VALUE`, and the interface answers `ok` or `no` on stdin. |
+
+The worker replaces IP and MAC addresses in readings. Other private data, such
+as names of networks, is the responsibility of `keep` and `drop`. Put a short
+addition to the role, such as a preference of the user, into `SPARK_ROLE_NOTE`.
+This route needs direct model access.
+
+```sh
+lua5.5 package.lua "$DKJSON" companion companion.lua --entry examples/companion.lua \
+  lua/base64.lua lua/json.lua lua/client.lua lua/model.lua lua/sequence.lua \
+  lua/registry.lua lua/speech.lua
+echo 'How are you?' | agent-lua companion.lua config.json text
+agent-lua companion.lua config.json mulaw 16000 question.raw
+```
+
 ## State and process lifecycle
 
 Set state through `--state-root`, `OXTORG_LUA_STATE_ROOT`, or `stateRoot`.
