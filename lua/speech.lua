@@ -153,9 +153,11 @@ local function decoder()
 end
 
 -- Find the audio in a stream of chat completion events. An event can be longer
--- than the free memory, so do not wait for its end. sink() gets linear samples.
-function Speech.audioParser(sink)
-    local decode, buffer, inside = decoder(), "", false
+-- than the free memory, so do not wait for its end. sink() gets linear samples or,
+-- if encoded, the base64 text as it is in the JSON string, with a newline after
+-- each string.
+function Speech.audioParser(sink, encoded)
+    local decode, buffer, inside = not encoded and decoder(), "", false
     return function(chunk)
         buffer = buffer .. chunk
         while true do
@@ -163,10 +165,14 @@ function Speech.audioParser(sink)
                 local stop = buffer:find('"', 1, true)
                 local part = buffer:sub(1, (stop or #buffer + 1) - 1)
                 buffer = stop and buffer:sub(stop + 1) or ""
-                local samples = decode.feed(part)
-                if samples ~= "" then sink(samples) end
+                if encoded then
+                    if stop then part = part .. "\n" end
+                else
+                    part = decode.feed(part)
+                end
+                if part ~= "" then sink(part) end
                 if not stop then return end
-                decode.finish()
+                if decode then decode.finish() end
                 inside = false
             else
                 -- In a text of the model these quotes have a backslash.
@@ -184,7 +190,9 @@ end
 
 -- Say a text with the model in config.voice, which answers POST
 -- /v1/chat/completions with a stream of linear 16-bit samples. voice.player is
--- a program that plays them from stdin; "{rate}" in it is the sample rate.
+-- a program that plays them from stdin; "{rate}" in it is the sample rate. With
+-- voice.encoded the program gets lines of base64, a line with a dot at the end,
+-- and then ends after the last sound. Lua is too slow to decode on a small board.
 -- started() runs before the first sound. Return after the last one.
 function Speech.say(config, text, started)
     local core, process = require("asenta.core"), require("asenta.process")
@@ -194,6 +202,7 @@ function Speech.say(config, text, started)
     assert(type(voice.player) == "table" and tostring(voice.player[1]):sub(1, 1) == "/",
         "the player needs an absolute program path")
     -- The patterns can need a character after the word.
+    if voice.numbers == "ru" then text = require("numerals").russian(text) end
     text = text .. " "
     for _, pair in ipairs(voice.replace or {}) do text = text:gsub(pair[1], pair[2]) end
     text = text:match("^%s*(.-)%s*$")
@@ -211,6 +220,14 @@ function Speech.say(config, text, started)
             finish = math.max(finish or now, now) + #part * 500 / rate
         end
     end
+    local function start()
+        assert(rate >= 8000 and rate <= 48000, "invalid sample rate")
+        local argv = {}
+        for index, value in ipairs(voice.player) do argv[index] = value:gsub("{rate}", tostring(rate)) end
+        player = process.spawn{argv=argv, stdoutBytes=4096, stderrBytes=1024,
+            env={PATH="/bin:/sbin:/usr/bin:/usr/sbin", LC_ALL="C", HOME="/tmp"}}
+        started()
+    end
     local function open(samples)
         -- A server can send a WAV header in place of plain samples.
         if samples:sub(1, 4) == "RIFF" then
@@ -218,27 +235,31 @@ function Speech.say(config, text, started)
             rate = ("<I4"):unpack(samples, 25)
             samples = samples:sub((last or 44) + 1)
         end
-        assert(rate >= 8000 and rate <= 48000, "invalid sample rate")
-        local argv = {}
-        for index, value in ipairs(voice.player) do argv[index] = value:gsub("{rate}", tostring(rate)) end
-        player = process.spawn{argv=argv, stdoutBytes=4096, stderrBytes=1024,
-            env={PATH="/bin:/sbin:/usr/bin:/usr/sbin", LC_ALL="C", HOME="/tmp"}}
-        started()
+        start()
         play(samples)
     end
-    local parse = Speech.audioParser(function(samples)
+    local function pass(text)
+        if not player then
+            if text == "\n" then return end
+            start()
+        end
+        if not player:send(text, 20000) then error("the player stopped", 0) end
+        finish = 0
+    end
+    local parse = Speech.audioParser(voice.encoded and pass or function(samples)
         if player then return play(samples) end
         first = first .. samples
         if #first >= 64 then
             samples, first = first, nil
             open(samples)
         end
-    end)
+    end, voice.encoded)
     local messages = json.array{{role="user", content=text}}
     if voice.instructions then table.insert(messages, 1, {role="system", content=voice.instructions}) end
     local ok, status, body = pcall(http.request, {method="POST",
         url=assert(endpoint.baseUrl, "endpoint is required"):gsub("/$", "") .. "/v1/chat/completions",
         token=token, caFile=transport.caFile, timeoutMs=voice.timeoutMs or 240000,
+        idleMs=voice.idleMs or 20000,
         -- A second of speech is about 28 bytes of text and 60 KB of base64. This is
         -- the limit of an error page, too, so it follows the text.
         maxBytes=262144 + 8192 * #text,
@@ -246,7 +267,25 @@ function Speech.say(config, text, started)
         body=json.encode{model=assert(voice.alias, "voice.alias is required"), stream=true,
             modalities=json.array{"text", "audio"}, audio={voice=voice.voice or "alloy", format="pcm16"},
             messages=messages}})
-    if ok and status and status >= 200 and status < 300 and player then
+    if voice.encoded and ok and status and status >= 200 and status < 300 and player then
+        -- The dot must be at the start of a line, also after a cut stream.
+        ok = player:send("\n.\n", 20000)
+        local reason
+        while ok do
+            local line
+            line, reason = player:receive(120000)
+            if not line then break end
+        end
+        -- The files of the player close a moment before its status is there.
+        local code = reason == "eof" and player:status()
+        for _ = 1, 100 do
+            if code ~= nil then break end
+            core.sleep(10)
+            code = player:status()
+        end
+        ok = code == 0
+        if not ok then status = "the player failed" end
+    elseif ok and status and status >= 200 and status < 300 and player then
         -- The player has the sound already, but it still needs time to play it.
         core.sleep(math.ceil(math.max(0, (finish or 0) - core.monotonic_ms())) + 400)
     end

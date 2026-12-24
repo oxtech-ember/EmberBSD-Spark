@@ -114,7 +114,7 @@ This route needs direct model access.
 ```sh
 lua5.5 package.lua "$DKJSON" companion companion.lua --entry examples/companion.lua \
   lua/base64.lua lua/json.lua lua/client.lua lua/model.lua lua/sequence.lua \
-  lua/registry.lua lua/speech.lua
+  lua/registry.lua lua/speech.lua lua/numerals.lua
 echo 'How are you?' | agent-lua companion.lua config.json text
 agent-lua companion.lua config.json mulaw 16000 question.raw
 echo 'What is this?' | agent-lua companion.lua config.json text photo.jpg
@@ -138,6 +138,9 @@ of the user message as it is; a model for conversation needs `instructions`.
 | `sampleRate` | Samples per second, 24000 by default. A WAV header in the stream has priority. |
 | `instructions` | Optional system message, for example "Read the text of the user aloud. Do not answer it." |
 | `player` | Program and arguments that play the samples from stdin. `{rate}` becomes the sample rate. The program must not wait for a full buffer. |
+| `encoded` | `true`: the program gets lines of base64 (with `\/` for `/`) and a line with only a dot at the end. It must end after the last sound. This is for a processor that is too slow to decode in Lua. |
+| `numbers` | `ru`: write numbers and the units after them as Russian words, for a voice that cannot read digits. This is before `replace`. |
+| `idleMs` | End the stream after this time without data, 20000 by default. |
 | `replace` | List of Lua patterns and replacements for the spoken text, for example for units. They work on bytes, so use `[%s%p]` for the end of a word. |
 
 ## State and process lifecycle

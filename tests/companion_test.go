@@ -331,6 +331,73 @@ func TestCompanionPhoto(t *testing.T) {
 	}
 }
 
+// The player decodes the sound, and its end is the end of the speech.
+func TestCompanionEncodedSpeech(t *testing.T) {
+	directory := t.TempDir()
+	file := filepath.Join(directory, "sound")
+	stream := "data: {\"data\":\"AAEC\\/w==\"}\n\ndata: {\"data\":\"\"}\n\ndata: {\"data\": \"" + strings.Repeat("Ab+/", 3000) + "\"}\n\n"
+	want := "AAEC\\/w==\n\n" + strings.Repeat("Ab+/", 3000) + "\n\n"
+	script := "echo {rate} > " + file + ".rate; while IFS= read -r l; do [ \"$l\" = . ] && break; printf '%s\\n' \"$l\"; done > " + file + "; sleep 0.3; "
+	for _, test := range []struct {
+		name, stream, exit, output string
+		part                       int
+	}{{"whole", stream, "exit 0", "answer\tДа, 2 В.\nspeak\n", 1 << 20}, {"parts", stream, "exit 0", "answer\tДа, 2 В.\nspeak\n", 5},
+		{"failed", stream, "exit 1", "answer\tДа, 2 В.\nspeak\nmute\n", 1 << 20},
+		{"no audio", "data: [DONE]\n\n", "exit 0", "answer\tДа, 2 В.\nmute\n", 100}} {
+		m := &companionModel{t: t, replies: []string{modelReply(modelText("Да, 2 В."))}, voice: map[string]any{
+			"alias": "voice", "encoded": true, "numbers": "ru", "player": []string{"/bin/sh", "-c", script + test.exit}}}
+		for at := 0; at < len(test.stream); at += test.part {
+			m.stream = append(m.stream, test.stream[at:min(at+test.part, len(test.stream))])
+		}
+		start := time.Now()
+		output, err := runCompanion(t, m, directory, "device-secret", "Как ты?\n", "text")
+		if err != nil || output != test.output {
+			t.Error(test.name, err, output)
+		}
+		message := m.spoken["messages"].([]any)[0].(map[string]any)
+		if message["content"] != "Да, два вольта." {
+			t.Error(test.name, "text:", message)
+		}
+		if test.name == "no audio" {
+			continue
+		}
+		if got, _ := os.ReadFile(file); string(got) != want {
+			t.Error(test.name, "lines:", len(got), len(want))
+		}
+		if rate, _ := os.ReadFile(file + ".rate"); string(rate) != "24000\n" {
+			t.Error(test.name, "rate:", string(rate))
+		}
+		if took := time.Since(start); took < 300*time.Millisecond {
+			t.Error(test.name, "ended after", took)
+		}
+	}
+}
+
+func TestRussianNumerals(t *testing.T) {
+	root, _ := filepath.Abs("..")
+	script := filepath.Join(t.TempDir(), "numbers.lua")
+	os.WriteFile(script, []byte(`package.path = arg[1] .. "/lua/?.lua"
+for line in io.lines() do print((require("numerals").russian(line))) end`), 0600)
+	var input, want strings.Builder
+	for _, pair := range [][2]string{
+		{"Заряд 4,191 В, ток 0,000 А, −5 °C.", "Заряд четыре целых сто девяносто одна тысячная вольта, ток ноль ампер, минус пять градусов."},
+		{"1,5%; 21 мин, 12 мин, 2 сек", "одна целая пять десятых процента; двадцать одна минута, двенадцать минут, две секунды"},
+		{"1 718 744, 2001 КБ, 5 КБ.", "один миллион семьсот восемнадцать тысяч семьсот сорок четыре, две тысячи один килобайт, пять килобайт."},
+		{"1,5 200 мА, 12:30 200", "одна целая пять десятых двести миллиампер, двенадцать тридцать двести"},
+		{"24.12.2026, 12:05", "двадцать четыре двенадцать две тысячи двадцать шесть, двенадцать ноль пять"},
+		{"3 Вольт, a-3, ESP32.", "три Вольт, a-три, ESP тридцать два."},
+		{"Без чисел.", "Без чисел."}} {
+		input.WriteString(pair[0] + "\n")
+		want.WriteString(pair[1] + "\n")
+	}
+	command := exec.Command(filepath.Join(root, "build/agent-lua"), script, root)
+	command.Stdin = strings.NewReader(input.String())
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != want.String() {
+		t.Errorf("%v\n%s", err, output)
+	}
+}
+
 func TestCompanionSaysTheAnswer(t *testing.T) {
 	directory := t.TempDir()
 	samples := make([]byte, 24001*2)
