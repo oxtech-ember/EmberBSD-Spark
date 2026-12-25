@@ -133,6 +133,8 @@ local function answer(configPath, kind, rate, recording, photo)
     local config = json.decode(readFile(configPath, 65536))
     local directory = configPath:match("^(.*/)") or "./"
     local settings = assert(config.companion, "companion configuration is required")
+    -- The interface can have a language of its own.
+    local language = os.getenv("SPARK_LANGUAGE") or settings.language
     config.server = config.server or {}
     config.transport = config.transport or {}
     local ca = config.transport.caFile
@@ -144,7 +146,7 @@ local function answer(configPath, kind, rate, recording, photo)
         question = assert(io.read("l"), "expected a question")
     else
         local ok, text = pcall(Speech.transcribe, config, recording,
-            {format=kind, sampleRate=math.tointeger(tonumber(rate)), language=settings.language})
+            {format=kind, sampleRate=math.tointeger(tonumber(rate)), language=language})
         if not ok then
             if type(text) == "table" then
                 -- The server has no speech API, or not with this model.
@@ -199,6 +201,8 @@ local function answer(configPath, kind, rate, recording, photo)
             emit("answer", text)
             remember(settings.history, past, question, text)
             if config.voice and os.getenv("SPARK_ALOUD") == "1" then
+                -- The words for the numbers are of one language.
+                if language and config.voice.numbers ~= language then config.voice.numbers = nil end
                 -- The answer is there, so this error does not change the result.
                 local ok, err = pcall(Speech.say, config, text, function() emit("speak") end)
                 if not ok then

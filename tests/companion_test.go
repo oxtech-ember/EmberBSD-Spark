@@ -23,6 +23,7 @@ type companionModel struct {
 	audio    []byte
 	speech   map[string]any
 	voice    map[string]any
+	language string // of SPARK_LANGUAGE
 	stream   []string
 	spoken   map[string]any
 }
@@ -72,7 +73,7 @@ func (m *companionModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
-		if r.FormValue("model") != "whisper" || r.FormValue("language") != "ru" {
+		if r.FormValue("model") != "whisper" || r.FormValue("language") != m.language {
 			m.t.Error("speech form:", r.Form)
 		}
 		file, header, err := r.FormFile("file")
@@ -278,7 +279,7 @@ func TestCompanionOpenAISpeech(t *testing.T) {
 	file := filepath.Join(directory, "speech.raw")
 	audio := bytes.Repeat([]byte{0xff, 0x7f, 0x80, 0x00, 0xf0}, 2001)
 	os.WriteFile(file, audio, 0600)
-	m := &companionModel{t: t, speech: map[string]any{"api": "openai", "alias": "whisper"},
+	m := &companionModel{t: t, language: "ru", speech: map[string]any{"api": "openai", "alias": "whisper"},
 		replies: []string{modelReply(modelText("Да."))}}
 	output, err := runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)
 	if err != nil || output != "heard\tКак батарея?\nanswer\tДа.\n" {
@@ -291,6 +292,17 @@ func TestCompanionOpenAISpeech(t *testing.T) {
 	want := []byte{0, 0, 0, 0, 0x7c, 0x7d, 0x84, 0x82, 120, 0}
 	if got := m.audio[44:54]; !bytes.Equal(got, want) || !bytes.Equal(m.audio[len(m.audio)-10:], want) {
 		t.Error("samples:", got)
+	}
+	// The interface selects a language. Russian words for numbers are wrong then.
+	m.language, m.replies = "zh", []string{modelReply(modelText("2 V。"))}
+	m.voice = map[string]any{"alias": "voice", "numbers": "ru", "player": []string{"/bin/cat"}}
+	t.Setenv("SPARK_LANGUAGE", "zh")
+	output, err = runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)
+	if err != nil || output != "heard\tКак батарея?\nanswer\t2 V。\nmute\n" {
+		t.Fatal(err, output)
+	}
+	if text := m.spoken["messages"].([]any)[0].(map[string]any)["content"]; text != "2 V。" {
+		t.Error("spoken text:", text)
 	}
 	m.speech["alias"] = "missing"
 	output, _ = runCompanion(t, m, directory, "device-secret", "", "mulaw", "16000", file)

@@ -101,7 +101,7 @@ object of the configuration:
 
 | Field | Meaning |
 |---|---|
-| `language` | Language of the speech, for example `ru`. |
+| `language` | Language of the speech, for example `ru`. The variable `SPARK_LANGUAGE` has priority, so that an interface can change it. |
 | `history` | File for the last four questions and answers. Without it each question stands alone. Use a directory that no other user can write. |
 | `readings` | Programs that read the device. `argv` starts with an absolute path; there is no shell. `keep` and `drop` are lists of Lua patterns for lines, and `last` is the number of lines from the end (at most 60). |
 | `settings` | Integer values with `minimum` and `maximum`. The worker writes `set NAME VALUE`, and the interface answers `ok` or `no` on stdin. |
@@ -139,7 +139,7 @@ of the user message as it is; a model for conversation needs `instructions`.
 | `instructions` | Optional system message, for example "Read the text of the user aloud. Do not answer it." |
 | `player` | Program and arguments that play the samples from stdin. `{rate}` becomes the sample rate. The program must not wait for a full buffer. |
 | `encoded` | `true`: the program gets lines of base64 (with `\/` for `/`) and a line with only a dot at the end. It must end after the last sound. This is for a processor that is too slow to decode in Lua. |
-| `numbers` | `ru`: write numbers and the units after them as Russian words, for a voice that cannot read digits. This is before `replace`. |
+| `numbers` | `ru`: write numbers and the units after them as Russian words, for a voice that cannot read digits. This is before `replace`, and only if the language of the speech is not another one. |
 | `idleMs` | End the stream after this time without data, 20000 by default. |
 | `replace` | List of Lua patterns and replacements for the spoken text, for example for units. They work on bytes, so use `[%s%p]` for the end of a word. |
 
